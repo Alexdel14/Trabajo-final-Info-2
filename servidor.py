@@ -1,6 +1,9 @@
 import socket
 import sys
 import threading
+# --- NUEVO PARTE 3 ---
+from cola_reparaciones import ColaReparaciones
+# --- FIN NUEVO PARTE 3 ---
 from parque import ParqueEolico
 
 clientes_conectados = {}
@@ -97,6 +100,86 @@ def cliente_conectado(identificador: str) -> bool:
     """Comprueba si un aerogenerador tiene un cliente conectado."""
     with lock_clientes:
         return identificador in clientes_conectados
+
+
+# --- NUEVO PARTE 3 ---
+def mostrar_estado_cola(cola: ColaReparaciones):
+    """Muestra los identificadores pendientes en orden y su cantidad."""
+    pendientes = cola.consultar_pendientes()
+    if not pendientes:
+        print("Cola de reparaciones vacía.")
+        return
+
+    print(f"Reparaciones pendientes: {len(pendientes)}")
+    print("Frente: " + " -> ".join(pendientes))
+
+
+def cargar_averias_iniciales(parque: ParqueEolico, cola: ColaReparaciones):
+    """Encola una vez los aerogeneradores inicialmente AVERIADOS en orden de carga."""
+    for area in parque.areas:
+        for ag in area.aerogeneradores:
+            if ag.estado == "AVERIADO":
+                cola.encolar(ag.identificador)
+
+
+def atender_cola_reparaciones(parque: ParqueEolico, cola: ColaReparaciones):
+    """Atiende hasta size incidencias iniciales con reintento al final."""
+    limite_intentos = cola.size
+    intentos = 0
+
+    while intentos < limite_intentos:
+        if cola.vacia():
+            break
+
+        if parque.tecnicos_disponibles() <= 0:
+            break
+
+        identificador = cola.desencolar()
+        if identificador is None:
+            break
+
+        intentos += 1
+
+        if not cliente_conectado(identificador):
+            cola.encolar(identificador)
+            print(f"{identificador}: sin conexión; vuelve al final de la cola")
+            continue
+
+        ag = parque.buscar_aerogenerador(identificador)
+        if (
+            ag is None
+            or ag.estado != "AVERIADO"
+            or ag.codigo_averia not in ("E1", "E2")
+            or parque.tecnicos_disponibles() <= 0
+        ):
+            cola.encolar(identificador)
+            print(
+                f"{identificador}: no se puede iniciar la reparación; "
+                "vuelve al final de la cola"
+            )
+            continue
+
+        if not enviar_orden_y_esperar(identificador, "INICIAR_REPARACION"):
+            cola.encolar(identificador)
+            print(
+                f"{identificador}: sin confirmación válida; "
+                "vuelve al final de la cola"
+            )
+            continue
+
+        print(f"{identificador} ha confirmado la orden.")
+
+        if parque.reparar_aerogenerador(identificador):
+            print(f"{identificador}: reparación iniciada")
+        else:
+            cola.encolar(identificador)
+            print(
+                f"{identificador}: no se pudo iniciar la reparación; "
+                "vuelve al final de la cola"
+            )
+
+    mostrar_estado_cola(cola)
+# --- FIN NUEVO PARTE 3 ---
 
 
 def manejar_cliente(sock_cliente: socket.socket, addr, parque: ParqueEolico):
@@ -356,9 +439,15 @@ def main():
         sys.exit(1)
 
     parque = ParqueEolico()
+    # --- NUEVO PARTE 3 ---
+    cola_reparaciones = ColaReparaciones()
+    # --- FIN NUEVO PARTE 3 ---
 
     try:
         parque.cargar_configuracion(sys.argv[2])
+        # --- NUEVO PARTE 3 ---
+        cargar_averias_iniciales(parque, cola_reparaciones)
+        # --- FIN NUEVO PARTE 3 ---
     except Exception as e:
         print(f"Error al cargar el escenario: {e}")
         sys.exit(1)
@@ -430,8 +519,11 @@ def main():
         print("4) Activar aerogenerador")
         print("5) Desactivar aerogenerador")
         print("6) Orientar aerogenerador")
-        print("7) Iniciar reparación")
+        # --- NUEVO PARTE 3 ---
+        print("7) Atender cola de reparaciones")
         print("8) Avanzar al siguiente paso")
+        print("9) Consultar cola de reparaciones")
+        # --- FIN NUEVO PARTE 3 ---
         print("0) Cerrar centro de control")
 
         try:
@@ -534,7 +626,9 @@ def main():
                 print(f"Orientación: {ag.orientacion}")
                 print(f"Desgaste: {ag.desgaste}/{ag.umbral}")
 
-        elif opcion in ("4", "5", "6", "7"):
+        # --- NUEVO PARTE 3 ---
+        elif opcion in ("4", "5", "6"):
+        # --- FIN NUEVO PARTE 3 ---
             ag = seleccionar_aerogenerador(parque)
 
             if not ag:
@@ -597,30 +691,10 @@ def main():
                     f"{identificador} orientado a {d}."
                 )
 
-            elif opcion == "7":
-                if ag.estado != "AVERIADO":
-                    print("El aerogenerador no está averiado.")
-                    continue
-
-                if parque.tecnicos_disponibles() <= 0:
-                    print("No hay técnicos disponibles.")
-                    continue
-
-                if ag.codigo_averia not in ("E1", "E2"):
-                    print("No se puede reparar esta avería.")
-                    continue
-
-                ejecutar_operacion_remota(
-                    ag,
-                    "INICIAR_REPARACION",
-                    lambda: (
-                        ag.estado == "AVERIADO"
-                        and parque.tecnicos_disponibles() > 0
-                        and ag.codigo_averia in ("E1", "E2")
-                    ),
-                    lambda: parque.reparar_aerogenerador(identificador),
-                    f"{identificador}: reparación iniciada."
-                )
+        # --- NUEVO PARTE 3 ---
+        elif opcion == "7":
+            atender_cola_reparaciones(parque, cola_reparaciones)
+        # --- FIN NUEVO PARTE 3 ---
 
         elif opcion == "8":
             avisos = parque.avanzar_paso()
@@ -633,7 +707,12 @@ def main():
                 for aviso in avisos:
                     print(f"AVISO: {aviso}")
 
-                    ident = aviso.split(":")[0].strip()
+                    ident = aviso.split(":", 1)[0].strip()
+
+                    # --- NUEVO PARTE 3 ---
+                    if ": nueva avería " in aviso:
+                        cola_reparaciones.encolar(ident)
+                    # --- FIN NUEVO PARTE 3 ---
 
                     with lock_clientes:
                         sock = clientes_conectados.get(ident)
@@ -647,6 +726,22 @@ def main():
 
             else:
                 print("No se han producido nuevas incidencias.")
+
+            # --- NUEVO PARTE 3 ---
+            atender_cola_reparaciones(parque, cola_reparaciones)
+
+            print(
+                "Servicio operativo:",
+                "CUMPLE"
+                if parque.cumple_servicio()
+                else "INSUFICIENTE"
+            )
+            # --- FIN NUEVO PARTE 3 ---
+
+        # --- NUEVO PARTE 3 ---
+        elif opcion == "9":
+            mostrar_estado_cola(cola_reparaciones)
+        # --- FIN NUEVO PARTE 3 ---
 
         else:
             print("Opción no válida.")
